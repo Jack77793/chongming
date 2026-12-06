@@ -536,55 +536,70 @@ impl EpipolarHungarianAssociationModule {
         let mut selected: Vec<AssociatedRayGroup> = Vec::new();
         let score_def = ScoreDefinition::independent_station_count_v1();
 
-        // Stage 1: Track-prediction-first ray claiming (2-station continuation allowed).
+        // Stage 1: Joint minimum-cost track-prediction-first ray assignment (2-station continuation allowed).
         if !predictions.is_empty() {
-            let mut sorted_preds: Vec<&TrackPrediction> = predictions.iter().collect();
-            sorted_preds.sort_by(|a, b| a.track_id.cmp(&b.track_id));
-
-            for pred in sorted_preds {
-                if used_ray_indices.len() == n_rays {
-                    break;
+            let mut raw_preds: Vec<&TrackPrediction> = predictions.iter().collect();
+            raw_preds.sort_by(|a, b| a.track_id.cmp(&b.track_id));
+            // Suppress co-located kinematically duplicate predictions before joint per-station
+            // Hungarian matching so duplicates cannot split one target's rays across stations.
+            let mut sorted_preds: Vec<&TrackPrediction> = Vec::with_capacity(raw_preds.len());
+            for cand_pred in raw_preds {
+                let is_dup = sorted_preds.iter().any(|kept| {
+                    norm3(sub3(cand_pred.position_enu_m, kept.position_enu_m)) <= merge_m
+                        && norm3(sub3(cand_pred.velocity_enu_mps, kept.velocity_enu_mps)) <= 1.0
+                });
+                if !is_dup {
+                    sorted_preds.push(cand_pred);
                 }
-                let p_pos = pred.position_enu_m;
-                let rem: Vec<usize> = (0..n_rays)
-                    .filter(|idx| !used_ray_indices.contains(idx))
-                    .collect();
-                if rem.len() < min_track_st {
-                    break;
-                }
+            }
 
-                let mut best_per_sid: HashMap<&str, (f64, usize)> = HashMap::new();
-                let mut valid_count = 0usize;
-                for &r_idx in &rem {
-                    let delta = sub3(p_pos, origins[r_idx]);
-                    let depth = dot3(directions[r_idx], delta);
-                    if depth <= self.min_depth_m {
-                        continue;
-                    }
-                    let perp = norm3(sub3(delta, scale3(directions[r_idx], depth)));
-                    if perp > pred_gate {
-                        continue;
-                    }
-                    valid_count += 1;
-                    let sid = sids[r_idx].as_str();
-                    match best_per_sid.get_mut(sid) {
-                        Some(prev) => {
-                            if perp < prev.0 {
-                                *prev = (perp, r_idx);
-                            }
+            let mut rays_by_sid: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (r_idx, sid) in sids.iter().enumerate() {
+                rays_by_sid.entry(sid.as_str()).or_default().push(r_idx);
+            }
+
+            let mut claimed_by_pred: Vec<Vec<(f64, usize)>> = vec![Vec::new(); sorted_preds.len()];
+            for sid_idxs in rays_by_sid.values() {
+                let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+                for (pred_idx, pred) in sorted_preds.iter().enumerate() {
+                    let p_pos = pred.position_enu_m;
+                    for &r_idx in sid_idxs {
+                        let delta = sub3(p_pos, origins[r_idx]);
+                        let depth = dot3(directions[r_idx], delta);
+                        if depth <= self.min_depth_m {
+                            continue;
                         }
-                        None => {
-                            best_per_sid.insert(sid, (perp, r_idx));
+                        let perp = norm3(sub3(delta, scale3(directions[r_idx], depth)));
+                        if perp <= pred_gate {
+                            edges.push((pred_idx, r_idx, perp));
                         }
                     }
                 }
-                if valid_count < min_track_st || best_per_sid.len() < min_track_st {
+                if !edges.is_empty() {
+                    for (pred_idx, r_idx, d_val) in sparse_gated_bipartite_match(&edges, pred_gate)
+                    {
+                        claimed_by_pred[pred_idx].push((d_val, r_idx));
+                    }
+                }
+            }
+
+            struct Stage1Candidate<'a> {
+                station_count: usize,
+                max_perp: f64,
+                track_id: &'a str,
+                pred_idx: usize,
+                clique: Vec<usize>,
+                pt: Vec3,
+            }
+            let mut validated_stage1: Vec<Stage1Candidate<'_>> = Vec::new();
+            for (pred_idx, pred) in sorted_preds.iter().enumerate() {
+                let claimed = &mut claimed_by_pred[pred_idx];
+                if claimed.len() < min_track_st {
                     continue;
                 }
-
-                let mut sorted_best: Vec<(f64, usize)> = best_per_sid.into_values().collect();
-                sorted_best.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                let mut clique: Vec<usize> = sorted_best.into_iter().map(|(_d, idx)| idx).collect();
+                let p_pos = pred.position_enu_m;
+                claimed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let mut clique: Vec<usize> = claimed.iter().map(|&(_d, idx)| idx).collect();
 
                 let mut pt_res =
                     self.triangulate_and_validate(&clique, &origins, &directions, pair_gate);
@@ -611,19 +626,43 @@ impl EpipolarHungarianAssociationModule {
                         self.triangulate_and_validate(&clique, &origins, &directions, pair_gate);
                 }
 
-                let Some((pt, _max_perp)) = pt_res else {
+                let Some((pt, max_perp)) = pt_res else {
                     continue;
                 };
                 if norm3(sub3(pt, p_pos)) > pred_gate {
                     continue;
                 }
+                validated_stage1.push(Stage1Candidate {
+                    station_count: clique.len(),
+                    max_perp,
+                    track_id: pred.track_id.as_str(),
+                    pred_idx,
+                    clique,
+                    pt,
+                });
+            }
+
+            validated_stage1.sort_by(|a, b| {
+                b.station_count
+                    .cmp(&a.station_count)
+                    .then_with(|| a.max_perp.total_cmp(&b.max_perp))
+                    .then_with(|| a.track_id.cmp(b.track_id))
+            });
+
+            for Stage1Candidate {
+                pred_idx,
+                mut clique,
+                pt,
+                ..
+            } in validated_stage1
+            {
                 if selected_positions
                     .iter()
                     .any(|&pos| norm3(sub3(pt, pos)) <= merge_m)
                 {
                     continue;
                 }
-
+                let pred = sorted_preds[pred_idx];
                 clique.sort_unstable();
                 let mut ids: Vec<EventId> = clique.iter().map(|&r| all_ids[r].clone()).collect();
                 ids.sort();

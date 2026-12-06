@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from typing import cast
 
 import numpy as np
@@ -134,6 +135,9 @@ class ContinuityPolicy:
     - ``process_accel_std_mps2``: constant-velocity white-acceleration noise standard deviation.
     - ``measurement_floor_std_m``: isotropic position measurement std floor added to ``R``.
     - ``init_vel_std_mps``: initial 3D velocity uncertainty std when seeding a track.
+    - ``velocity_direction_weight``: OCM cosine penalty weight added to Mahalanobis cost (``0.0`` disables).
+    - ``velocity_direction_min_speed_mps``: minimum track speed before applying direction consistency cost.
+    - ``velocity_direction_lookback_ns``: lookback span for the observation-centric displacement anchor.
     """
 
     confirmation_count: int = 3
@@ -150,6 +154,9 @@ class ContinuityPolicy:
     process_accel_std_mps2: float = 3.0
     measurement_floor_std_m: float = 0.08
     init_vel_std_mps: float = 2.0
+    velocity_direction_weight: float = 1.5
+    velocity_direction_min_speed_mps: float = 0.5
+    velocity_direction_lookback_ns: int = 250_000_000
 
 
 @dataclass
@@ -162,6 +169,7 @@ class _ContinuityTrack:
     hit_count: int = 1
     miss_count: int = 0
     lifecycle: m.TrackLifecycle = m.TrackLifecycle.TENTATIVE
+    recent_observations: deque[tuple[int, Array]] = field(default_factory=lambda: deque(maxlen=8))
 
 
 class TemporalContinuityTrackingModule(ModuleShell):
@@ -209,6 +217,11 @@ class TemporalContinuityTrackingModule(ModuleShell):
             or cfg.measurement_floor_std_m <= 0.0
             or not math.isfinite(cfg.init_vel_std_mps)
             or cfg.init_vel_std_mps <= 0.0
+            or not math.isfinite(cfg.velocity_direction_weight)
+            or cfg.velocity_direction_weight < 0.0
+            or not math.isfinite(cfg.velocity_direction_min_speed_mps)
+            or cfg.velocity_direction_min_speed_mps < 0.0
+            or cfg.velocity_direction_lookback_ns <= 0
         ):
             raise ValueError("invalid continuity tracking policy")
         self.center_session_id = center_session_id
@@ -251,13 +264,24 @@ class TemporalContinuityTrackingModule(ModuleShell):
         pred_p = f_mat @ track.covariance @ f_mat.T + q_mat
         return pred_x, 0.5 * (pred_p + pred_p.T)
 
+    def _direction_anchor(self, track: _ContinuityTrack, time_ns: int) -> Array | None:
+        if not track.recent_observations:
+            return None
+        cutoff_ns = time_ns - self.policy.velocity_direction_lookback_ns
+        for obs_t_ns, obs_pos in track.recent_observations:
+            if obs_t_ns >= cutoff_ns:
+                return obs_pos
+        return track.recent_observations[-1][1]
+
     def _association_cost(
         self,
+        track: _ContinuityTrack,
         pred_x: Array,
         pred_p: Array,
         pos: Array,
         r_mat: Array,
         euclid_gate: float,
+        time_ns: int,
     ) -> float:
         innov = pos - pred_x[:3]
         if float(np.linalg.norm(innov)) > euclid_gate:
@@ -269,6 +293,20 @@ class TemporalContinuityTrackingModule(ModuleShell):
             return math.inf
         if not math.isfinite(maha2) or maha2 > self.policy.mahalanobis_gate_sq:
             return math.inf
+        if self.policy.velocity_direction_weight > 0.0 and track.hit_count >= 2:
+            vel = track.state[3:]
+            speed = float(np.linalg.norm(vel))
+            if speed >= self.policy.velocity_direction_min_speed_mps:
+                anchor = self._direction_anchor(track, time_ns)
+                if anchor is not None:
+                    disp = pos - anchor
+                    disp_norm = float(np.linalg.norm(disp))
+                    min_disp = max(0.20, 2.5 * self.policy.measurement_floor_std_m)
+                    if disp_norm >= min_disp:
+                        cos_sim = max(
+                            -1.0, min(1.0, float(np.dot(disp, vel)) / (disp_norm * speed))
+                        )
+                        maha2 += self.policy.velocity_direction_weight * (1.0 - cos_sim)
         return maha2
 
     def _station_count(self, measurement: m.FusionMeasurement) -> int:
@@ -364,6 +402,7 @@ class TemporalContinuityTrackingModule(ModuleShell):
         recovered = track.lifecycle is m.TrackLifecycle.COASTING
         track.last_time_ns = measurement.reference_time_ns
         track.last_measurement = measurement
+        track.recent_observations.append((measurement.reference_time_ns, pos.copy()))
         track.hit_count += 1
         track.miss_count = 0
         if (
@@ -455,6 +494,10 @@ class TemporalContinuityTrackingModule(ModuleShell):
                 if t_ns > tr.last_time_ns and tid not in all_matched_tids
             }
 
+            match_gate = (
+                self.policy.mahalanobis_gate_sq + 2.0 * self.policy.velocity_direction_weight
+            )
+
             # Stage 1: Confirmed / Coasting tracks (may continue on >= 2 stations).
             confirmed_ids = sorted(
                 tid
@@ -465,6 +508,7 @@ class TemporalContinuityTrackingModule(ModuleShell):
             if confirmed_ids and obs_list:
                 cost = np.full((len(confirmed_ids), len(obs_list)), math.inf, dtype=np.float64)
                 for row, tid in enumerate(confirmed_ids):
+                    tr = self._tracks[tid]
                     px, pp = predictions[tid]
                     for col, (_meas, pos, r_mat, _ref, n_st) in enumerate(obs_list):
                         gate = (
@@ -472,8 +516,8 @@ class TemporalContinuityTrackingModule(ModuleShell):
                             if n_st < self.policy.min_seed_stations
                             else self.policy.association_gate_m
                         )
-                        cost[row, col] = self._association_cost(px, pp, pos, r_mat, gate)
-                for row, col, _ in _gated_bipartite_match(cost, self.policy.mahalanobis_gate_sq):
+                        cost[row, col] = self._association_cost(tr, px, pp, pos, r_mat, gate, t_ns)
+                for row, col, _ in _gated_bipartite_match(cost, match_gate):
                     tid = confirmed_ids[row]
                     px, pp = predictions[tid]
                     meas, pos, r_mat, ref, n_st = obs_list[col]
@@ -497,13 +541,14 @@ class TemporalContinuityTrackingModule(ModuleShell):
             if tentative_ids and rem_obs:
                 cost = np.full((len(tentative_ids), len(rem_obs)), math.inf, dtype=np.float64)
                 for row, tid in enumerate(tentative_ids):
+                    tr = self._tracks[tid]
                     px, pp = predictions[tid]
                     for c_idx, col in enumerate(rem_obs):
                         _meas, pos, r_mat, _ref, _n_st = obs_list[col]
                         cost[row, c_idx] = self._association_cost(
-                            px, pp, pos, r_mat, self.policy.association_gate_m
+                            tr, px, pp, pos, r_mat, self.policy.association_gate_m, t_ns
                         )
-                for row, c_idx, _ in _gated_bipartite_match(cost, self.policy.mahalanobis_gate_sq):
+                for row, c_idx, _ in _gated_bipartite_match(cost, match_gate):
                     tid = tentative_ids[row]
                     col = rem_obs[c_idx]
                     px, pp = predictions[tid]
@@ -546,6 +591,7 @@ class TemporalContinuityTrackingModule(ModuleShell):
                     hit_count=1,
                     miss_count=0,
                     lifecycle=lifecycle,
+                    recent_observations=deque([(t_ns, pos.copy())], maxlen=8),
                 )
                 self._tracks[tid] = track
                 all_seeded_tids.add(tid)

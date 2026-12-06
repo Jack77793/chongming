@@ -151,9 +151,12 @@ def score_planar_only(
                         fp_buckets["far"] += 1
 
     tp = gate_tp[primary_gate_px]
+    n_emitted = tp + fp_total
     rec = tp / n_truth if n_truth else 0.0
-    prec = tp / (tp + fp_total) if (tp + fp_total) else 0.0
+    prec = tp / n_emitted if n_emitted else 0.0
     f1 = 2 * rec * prec / (rec + prec) if (rec + prec) else 0.0
+    outlier_gt_1x = (fp_buckets["near_miss"] + fp_buckets["far"]) / n_emitted if n_emitted else None
+    outlier_gt_2x = fp_buckets["far"] / n_emitted if n_emitted else None
     return {
         "mode": "planar-only",
         "label": label,
@@ -169,6 +172,8 @@ def score_planar_only(
         "f1": round(f1, 4),
         "fp": fp_total,
         "fp_buckets": fp_buckets,
+        "outlier_ratio_gt_1x_gate": round(outlier_gt_1x, 4) if outlier_gt_1x is not None else None,
+        "outlier_ratio_gt_2x_gate": round(outlier_gt_2x, 4) if outlier_gt_2x is not None else None,
         "err_p50_px": round(float(np.percentile(errs, 50)), 2) if errs else None,
         "err_p95_px": round(float(np.percentile(errs, 95)), 2) if errs else None,
         "err_p99_px": round(float(np.percentile(errs, 99)), 2) if errs else None,
@@ -466,11 +471,12 @@ def run_spatial_only(
                 )
             )
 
-    preds_by_ns: dict[int, list[np.ndarray]] = defaultdict(list)
+    preds_by_ns: dict[int, list[tuple[str | None, np.ndarray]]] = defaultdict(list)
     win_lat_ms: list[float] = []
     t_wall_0 = time.perf_counter()
     t_cpu_0 = time.process_time()
     n_win = 0
+    has_track_ids = False
 
     if spatial_method == "epipolar-dlt":
         for t_ns in sorted(rays_by_ns):
@@ -478,7 +484,7 @@ def run_spatial_only(
             sols = run_epipolar_dlt_window(rays_by_ns[t_ns], min_stations=3, spatial_gate_m=0.5)
             win_lat_ms.append((time.perf_counter() - tw0) * 1000.0)
             n_win += 1
-            preds_by_ns[t_ns].extend(sols)
+            preds_by_ns[t_ns].extend((None, pt) for pt in sols)
     elif spatial_method in SPATIAL_TRACKER_REGISTRY:
         tracker = SPATIAL_TRACKER_REGISTRY[spatial_method](stations)
         for t_ns in sorted(rays_by_ns):
@@ -486,13 +492,14 @@ def run_spatial_only(
             sols = tracker.step(t_ns, rays_by_ns[t_ns])
             win_lat_ms.append((time.perf_counter() - tw0) * 1000.0)
             n_win += 1
-            preds_by_ns[t_ns].extend(sols)
+            preds_by_ns[t_ns].extend((None, pt) for pt in sols)
     elif spatial_method in (
         "voxel-cluster-continuity",
         "voxel-cluster-raw",
         "epipolar-center-continuity",
     ):
         use_cont = spatial_method in ("voxel-cluster-continuity", "epipolar-center-continuity")
+        has_track_ids = use_cont
         use_epipolar = spatial_method == "epipolar-center-continuity"
         min_st = 2 if use_cont else 3
         station_pos = np.array([s.main_camera_position_enu_m for s in stations], dtype=np.float64)
@@ -569,13 +576,13 @@ def run_spatial_only(
                 for te in res.tracks:
                     if te.lifecycle is TrackLifecycle.CONFIRMED and te.position_enu_m is not None:
                         preds_by_ns[int(te.event_time_ns)].append(
-                            np.asarray(te.position_enu_m, dtype=np.float64)
+                            (str(te.track_id), np.asarray(te.position_enu_m, dtype=np.float64))
                         )
             else:
                 for m_out in res.measurements:
                     if m_out.position_enu_m is not None:
                         preds_by_ns[int(m_out.reference_time_ns)].append(
-                            np.asarray(m_out.position_enu_m, dtype=np.float64)
+                            (None, np.asarray(m_out.position_enu_m, dtype=np.float64))
                         )
         algo.close()
     else:
@@ -597,7 +604,7 @@ def run_spatial_only(
             truth_by_ns[int(tf.experiment_time_ns)] = tmap
 
     truth_times = sorted(t for t in truth_by_ns if t >= warmup_ns)
-    aligned: dict[int, list[np.ndarray]] = defaultdict(list)
+    aligned: dict[int, list[tuple[str | None, np.ndarray]]] = defaultdict(list)
     for t_ns, pts in preds_by_ns.items():
         if t_ns < warmup_ns:
             continue
@@ -610,15 +617,33 @@ def run_spatial_only(
     fp_total = 0
     fp_buckets = {"dup": 0, "near_miss": 0, "far": 0}
     errs: list[float] = []
+    ids_total = 0
+    ids_early_term = 0
+    ids_wrong_assoc = 0
+    last_tid_for_gt: dict[str, str] = {}
+    last_gt_for_tid: dict[str, str] = {}
+
     for t_ns in truth_times:
         tmap = truth_by_ns[t_ns]
-        preds = aligned.get(t_ns, [])
+        pred_items = aligned.get(t_ns, [])
+        preds = [pt for _tid, pt in pred_items]
         for g in (0.25, 0.50, 1.00):
             matched, unmatched = match_one_to_one(tmap, preds, g)
             gate_tp[g] += len(matched)
             if math.isclose(g, 0.50):
                 n_truth += len(tmap)
-                errs.extend(d for _, d in matched.values())
+                for gt_id, (pi, dist) in matched.items():
+                    errs.append(dist)
+                    tid = pred_items[pi][0]
+                    if tid is not None:
+                        if gt_id in last_tid_for_gt and last_tid_for_gt[gt_id] != tid:
+                            ids_total += 1
+                            if tid in last_gt_for_tid and last_gt_for_tid[tid] != gt_id:
+                                ids_wrong_assoc += 1
+                            else:
+                                ids_early_term += 1
+                        last_tid_for_gt[gt_id] = tid
+                        last_gt_for_tid[tid] = gt_id
                 for pi in unmatched:
                     fp_total += 1
                     dmin = min(float(np.linalg.norm(preds[pi] - gt)) for gt in tmap.values())
@@ -630,9 +655,16 @@ def run_spatial_only(
                         fp_buckets["far"] += 1
 
     tp = gate_tp[0.50]
+    fn = n_truth - tp
+    n_emitted = tp + fp_total
     rec = tp / n_truth if n_truth else 0.0
-    prec = tp / (tp + fp_total) if (tp + fp_total) else 0.0
+    prec = tp / n_emitted if n_emitted else 0.0
     f1 = 2 * rec * prec / (rec + prec) if (rec + prec) else 0.0
+    mota = 1.0 - (fn + fp_total + ids_total) / n_truth if (has_track_ids and n_truth) else None
+    outlier_gt_0_50 = (
+        (fp_buckets["near_miss"] + fp_buckets["far"]) / n_emitted if n_emitted else None
+    )
+    outlier_gt_1_00 = fp_buckets["far"] / n_emitted if n_emitted else None
     rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
     return {
         "mode": "spatial-only",
@@ -646,8 +678,18 @@ def run_spatial_only(
         "recall": round(rec, 4),
         "precision": round(prec, 4),
         "f1": round(f1, 4),
+        "mota": round(mota, 4) if mota is not None else None,
+        "ids": ids_total if has_track_ids else None,
+        "ids_early_term": ids_early_term if has_track_ids else None,
+        "ids_wrong_assoc": ids_wrong_assoc if has_track_ids else None,
         "fp": fp_total,
         "fp_buckets": fp_buckets,
+        "outlier_ratio_gt_0_50m": round(outlier_gt_0_50, 4)
+        if outlier_gt_0_50 is not None
+        else None,
+        "outlier_ratio_gt_1_00m": round(outlier_gt_1_00, 4)
+        if outlier_gt_1_00 is not None
+        else None,
         "err_p50_m": round(float(np.percentile(errs, 50)), 3) if errs else None,
         "err_p95_m": round(float(np.percentile(errs, 95)), 3) if errs else None,
         "err_p99_m": round(float(np.percentile(errs, 99)), 3) if errs else None,

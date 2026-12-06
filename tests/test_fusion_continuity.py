@@ -195,6 +195,82 @@ class TemporalContinuityTrackingTests(unittest.TestCase):
             speed = sum(v * v for v in ev.velocity_enu_mps) ** 0.5
             self.assertGreater(speed, 5.0)  # true speed is 10.0 m/s
 
+    def test_velocity_direction_cost_prefers_aligned_trajectory(self) -> None:
+        dt = 40_000_000  # 0.04 s
+
+        # Orthogonal crossing: A moves +X, B moves +Y through (0, 0, 2); IDs remain preserved.
+        tracker = self._make_tracker(
+            ContinuityPolicy(
+                confirmation_count=3,
+                association_gate_m=2.0,
+                velocity_direction_weight=1.5,
+            )
+        )
+        tid_a: m.TrackId | None = None
+        tid_b: m.TrackId | None = None
+        for i in range(4):
+            t_ns = (i + 1) * dt
+            pos_a = (-0.9 + 0.3 * i, 0.0, 2.0)
+            pos_b = (0.0, -0.9 + 0.3 * i, 2.0)
+            evs = tracker.update(
+                (
+                    _meas(f"a{i}", t_ns, pos_a, ("s1", "s2", "s3")),
+                    _meas(f"b{i}", t_ns, pos_b, ("s1", "s2", "s3")),
+                ),
+                "clock-1",
+                t_ns,
+            )
+            if i == 0:
+                by_x = sorted(evs, key=lambda e: (e.position_enu_m or (0, 0, 0))[0])
+                tid_a = by_x[0].track_id
+                tid_b = by_x[1].track_id
+        assert tid_a is not None and tid_b is not None
+
+        t_ns = 5 * dt
+        evs = tracker.update(
+            (
+                _meas("a4", t_ns, (0.30, 0.0, 2.0), ("s1", "s2", "s3")),
+                _meas("b4", t_ns, (0.0, 0.30, 2.0), ("s1", "s2", "s3")),
+            ),
+            "clock-1",
+            t_ns,
+        )
+        by_x = sorted(evs, key=lambda e: (e.position_enu_m or (0, 0, 0))[0])
+        self.assertEqual(by_x[1].track_id, tid_a)
+        self.assertEqual(by_x[0].track_id, tid_b)
+
+        # Direct cost verification: at equal Mahalanobis distance from prediction,
+        # a velocity-aligned measurement strictly beats a sharp lateral deviation.
+        tracker_dir = self._make_tracker(
+            ContinuityPolicy(
+                confirmation_count=3,
+                association_gate_m=2.0,
+                velocity_direction_weight=1.5,
+            )
+        )
+        for i in range(3):
+            t_ns = (i + 1) * dt
+            tracker_dir.update(
+                (_meas(f"c{i}", t_ns, (0.3 * i, 0.0, 2.0), ("s1", "s2", "s3")),),
+                "clock-1",
+                t_ns,
+            )
+        track = next(iter(tracker_dir._tracks.values()))
+        t_next = 4 * dt
+        pred_x, pred_p = tracker_dir._predict_state(track, t_next)
+        r_mat = tracker_dir._r_floor.copy()
+        p_forward = pred_x[:3].copy()
+        p_forward[0] += 0.25
+        p_lateral = pred_x[:3].copy()
+        p_lateral[1] += 0.25
+        cost_forward = tracker_dir._association_cost(
+            track, pred_x, pred_p, p_forward, r_mat, 2.0, t_next
+        )
+        cost_lateral = tracker_dir._association_cost(
+            track, pred_x, pred_p, p_lateral, r_mat, 2.0, t_next
+        )
+        self.assertLess(cost_forward, cost_lateral)
+
 
 if __name__ == "__main__":
     unittest.main()

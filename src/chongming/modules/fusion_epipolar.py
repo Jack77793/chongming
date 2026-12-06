@@ -342,37 +342,62 @@ class EpipolarHungarianAssociationModule(ModuleShell):
         selected_positions: list[Array] = []
         selected: list[f.AssociatedRayGroup] = []
 
-        # Stage 1: Track-prediction-first ray claiming (O(T * m), 2-station continuation allowed).
+        # Stage 1: Joint minimum-cost track-prediction-first ray assignment (2-station continuation allowed).
         if predictions:
-            sorted_preds = sorted(predictions, key=lambda p: str(p.track_id))
-            for pred in sorted_preds:
-                if len(used_ray_indices) == n_rays:
-                    break
-                p_pos = np.asarray(pred.position_enu_m, dtype=np.float64)
-                rem = [idx for idx in range(n_rays) if idx not in used_ray_indices]
-                if len(rem) < min_track_st:
-                    break
-                rem_arr = np.asarray(rem, dtype=np.intp)
-                deltas = p_pos[None, :] - origins[rem_arr]
-                depths = np.einsum("ni,ni->n", directions[rem_arr], deltas)
-                perp = np.linalg.norm(deltas - depths[:, None] * directions[rem_arr], axis=1)
-                valid_idx = np.nonzero((depths > self.min_depth_m) & (perp <= pred_gate))[0]
-                if valid_idx.size < min_track_st:
-                    continue
+            # Suppress co-located kinematically duplicate predictions (same target) before joint
+            # per-station Hungarian matching so a duplicate track cannot split a single target's
+            # rays 2+2 across stations, while preserving genuinely crossing tracks (different velocities).
+            sorted_preds: list[f.TrackPrediction] = []
+            for cand_pred in sorted(predictions, key=lambda p: str(p.track_id)):
+                c_pos = np.asarray(cand_pred.position_enu_m, dtype=np.float64)
+                c_vel = np.asarray(cand_pred.velocity_enu_mps, dtype=np.float64)
+                is_dup = False
+                for kept in sorted_preds:
+                    k_pos = np.asarray(kept.position_enu_m, dtype=np.float64)
+                    k_vel = np.asarray(kept.velocity_enu_mps, dtype=np.float64)
+                    if (
+                        float(np.linalg.norm(c_pos - k_pos)) <= merge_m
+                        and float(np.linalg.norm(c_vel - k_vel)) <= 1.0
+                    ):
+                        is_dup = True
+                        break
+                if not is_dup:
+                    sorted_preds.append(cand_pred)
+            pred_positions = np.asarray([p.position_enu_m for p in sorted_preds], dtype=np.float64)
+            rays_by_sid: dict[str, list[int]] = defaultdict(list)
+            for r_idx, sid in enumerate(sids_tuple):
+                rays_by_sid[sid].append(r_idx)
 
-                # Pick the single closest ray per station to the predicted 3D position.
-                best_per_sid: dict[str, tuple[float, int]] = {}
-                for vi in valid_idx:
-                    r_idx = rem[int(vi)]
-                    sid = sids_tuple[r_idx]
-                    d_val = float(perp[int(vi)])
-                    prev = best_per_sid.get(sid)
-                    if prev is None or d_val < prev[0]:
-                        best_per_sid[sid] = (d_val, r_idx)
-                if len(best_per_sid) < min_track_st:
+            claimed_by_pred: list[list[tuple[float, int]]] = [[] for _ in range(len(sorted_preds))]
+            for sid in all_sids:
+                sid_idxs = rays_by_sid[sid]
+                if not sid_idxs:
                     continue
+                sid_arr = np.asarray(sid_idxs, dtype=np.intp)
+                sid_o = origins[sid_arr]  # (m, 3)
+                sid_d = directions[sid_arr]  # (m, 3)
+                # deltas: (T, m, 3)
+                deltas = pred_positions[:, None, :] - sid_o[None, :, :]
+                depths = np.einsum("mi,tmi->tm", sid_d, deltas)
+                perp = np.linalg.norm(deltas - depths[:, :, None] * sid_d[None, :, :], axis=2)
+                valid_t, valid_m = np.nonzero((depths > self.min_depth_m) & (perp <= pred_gate))
+                if valid_t.size == 0:
+                    continue
+                edges = [
+                    (int(ti), sid_idxs[int(mi)], float(perp[int(ti), int(mi)]))
+                    for ti, mi in zip(valid_t, valid_m, strict=True)
+                ]
+                for ti, r_idx, d_val in _sparse_gated_bipartite_match(edges, pred_gate):
+                    claimed_by_pred[ti].append((d_val, r_idx))
 
-                clique = [r_idx for _d, r_idx in sorted(best_per_sid.values())]
+            validated_stage1: list[tuple[int, float, str, int, list[int], Array]] = []
+            for pred_idx, pred in enumerate(sorted_preds):
+                claimed = claimed_by_pred[pred_idx]
+                if len(claimed) < min_track_st:
+                    continue
+                p_pos = pred_positions[pred_idx]
+                claimed.sort(key=lambda item: (item[0], item[1]))
+                clique = [r_idx for _d, r_idx in claimed]
                 # Iteratively drop worst outlier station ray if a clutter ray slipped into pred_gate.
                 pt_res = self._triangulate_and_validate(clique, origins, directions, pair_gate)
                 while pt_res is None and len(clique) > min_track_st:
@@ -392,12 +417,18 @@ class EpipolarHungarianAssociationModule(ModuleShell):
 
                 if pt_res is None:
                     continue
-                pt, _max_perp = pt_res
+                pt, max_perp = pt_res
                 if float(np.linalg.norm(pt - p_pos)) > pred_gate:
                     continue
+                validated_stage1.append(
+                    (-len(clique), max_perp, str(pred.track_id), pred_idx, clique, pt)
+                )
+
+            validated_stage1.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _neg_n, _max_perp, _tid_str, pred_idx, clique, pt in validated_stage1:
                 if any(float(np.linalg.norm(pt - pos)) <= merge_m for pos in selected_positions):
                     continue
-
+                pred = sorted_preds[pred_idx]
                 clique.sort()
                 ids = tuple(sorted(all_ids[r] for r in clique))
                 chosen = tuple(ray_list[r] for r in clique)

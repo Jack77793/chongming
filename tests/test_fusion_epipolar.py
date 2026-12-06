@@ -205,6 +205,79 @@ class TestEpipolarHungarianAssociation(unittest.TestCase):
             self.assertNotIn(m.StationId("s4"), grp.supporting_station_ids)
             self.assertGreaterEqual(len(grp.supporting_station_ids), 3)
 
+    def test_stage1_joint_minimum_cost_prevents_lexicographical_ray_stealing(self) -> None:
+        stations = {
+            "s1": (-10.0, -10.0, 2.0),
+            "s2": (10.0, -10.0, 2.0),
+            "s3": (0.0, 10.0, 2.0),
+        }
+        # Two targets 0.8 m apart; track-1 predicts slightly closer to t2 (0.35 m) than t1 (0.45 m),
+        # while track-2 predicts right on t2 (0.05 m). Greedy-by-track_id would let track-1 steal t2.
+        t1 = (-0.45, 0.0, 5.0)
+        t2 = (0.35, 0.0, 5.0)
+        rays = (
+            self.fixture.ray("s1", stations["s1"], target=t1, sequence=1),
+            self.fixture.ray("s2", stations["s2"], target=t1, sequence=1),
+            self.fixture.ray("s3", stations["s3"], target=t1, sequence=1),
+            self.fixture.ray("s1", stations["s1"], target=t2, sequence=2),
+            self.fixture.ray("s2", stations["s2"], target=t2, sequence=2),
+            self.fixture.ray("s3", stations["s3"], target=t2, sequence=2),
+        )
+        win = self.fixture.window(rays)
+        search = m.VoxelSearchSpec(
+            world_frame_id=m.WorldFrameId("world"),
+            min_enu_m=(-5.0, -5.0, 0.0),
+            max_enu_m=(5.0, 5.0, 10.0),
+            step_enu_m=(1.0, 1.0, 1.0),
+            forward_range_m=None,
+        )
+        cands = DirectEpipolarCandidateModule(
+            search=search, minimum_independent_stations=2
+        ).generate(win, ())
+        policy = f.AssociationPolicy(
+            minimum_independent_stations=2,
+            temporal_gate_ns=40_000_000,
+            spatial_gate_m=0.5,
+            ambiguity_score_margin=0.0,
+            prediction_spatial_gate_m=1.2,
+            maximum_hypotheses=1024,
+            maximum_search_nodes=1024,
+        )
+        assoc = EpipolarHungarianAssociationModule(policy=policy)
+        cov = tuple(tuple(0.1 if r == c else 0.0 for c in range(6)) for r in range(6))
+        pred1 = f.TrackPrediction(
+            center_session_id=win.key.center_session_id,
+            track_id=m.TrackId("center:track-1"),
+            clock_domain_id=win.key.capture_clock_domain_id,
+            world_frame_id=m.WorldFrameId("world"),
+            reference_time_ns=win.reference_time_ns,
+            valid_until_ns=win.reference_time_ns + 100_000_000,
+            position_enu_m=(0.0, 0.0, 5.0),
+            velocity_enu_mps=(-1.0, 0.0, 0.0),
+            conditional_state_covariance_enu=cov,  # type: ignore[arg-type]
+        )
+        pred2 = f.TrackPrediction(
+            center_session_id=win.key.center_session_id,
+            track_id=m.TrackId("center:track-2"),
+            clock_domain_id=win.key.capture_clock_domain_id,
+            world_frame_id=m.WorldFrameId("world"),
+            reference_time_ns=win.reference_time_ns,
+            valid_until_ns=win.reference_time_ns + 100_000_000,
+            position_enu_m=(0.30, 0.0, 5.0),
+            velocity_enu_mps=(1.0, 0.0, 0.0),
+            conditional_state_covariance_enu=cov,  # type: ignore[arg-type]
+        )
+        batch = assoc.associate(win, cands, (pred1, pred2))
+        self.assertEqual(len(batch.selected_groups), 2)
+        by_track = {g.prior_track_id: g for g in batch.selected_groups}
+        self.assertIn(pred1.track_id, by_track)
+        self.assertIn(pred2.track_id, by_track)
+        # track-1 must receive sequence=1 rays (t1), track-2 must receive sequence=2 rays (t2).
+        t1_seqs = {eid[2] for eid in by_track[pred1.track_id].supporting_ray_event_ids}
+        t2_seqs = {eid[2] for eid in by_track[pred2.track_id].supporting_ray_event_ids}
+        self.assertEqual(t1_seqs, {1})
+        self.assertEqual(t2_seqs, {2})
+
 
 if __name__ == "__main__":
     unittest.main()

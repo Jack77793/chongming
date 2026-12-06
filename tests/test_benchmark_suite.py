@@ -49,6 +49,8 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertAlmostEqual(res["recall"], 0.5)
         self.assertAlmostEqual(res["precision"], 0.25)
         self.assertEqual(res["fp_buckets"], {"dup": 1, "near_miss": 1, "far": 1})
+        self.assertAlmostEqual(res["outlier_ratio_gt_1x_gate"], 0.5)
+        self.assertAlmostEqual(res["outlier_ratio_gt_2x_gate"], 0.25)
         self.assertEqual(res["d_eff_p50_px"], 6.0)
         self.assertIn("4-8px", res["recall_by_d_eff_bin"])
 
